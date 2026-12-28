@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -446,10 +447,15 @@ func (d *BaiduNetdisk) precreate(ctx context.Context, path string, streamSize in
 		return nil, err
 	}
 
-	// 修复时间，具体原因见 Put 方法注释的 **注意**
 	if precreateResp.ReturnType == 2 {
+		if err := validateFileResult(path, precreateResp.File); err != nil {
+			return nil, err
+		}
+		// 修复时间，具体原因见 Put 方法注释的 **注意**
 		precreateResp.File.Ctime = ctime
 		precreateResp.File.Mtime = mtime
+	} else if precreateResp.Uploadid == "" {
+		return nil, fmt.Errorf("baidu precreate returned empty uploadid for %s (return_type=%d)", path, precreateResp.ReturnType)
 	}
 
 	return &precreateResp, nil

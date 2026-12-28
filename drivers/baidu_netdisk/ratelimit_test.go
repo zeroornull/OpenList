@@ -42,15 +42,19 @@ func TestParseAPIError(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			e := parseAPIError("u", []byte(c.body))
+			err := parseAPIError("u", []byte(c.body))
 			if c.wantNil {
-				if e != nil {
-					t.Fatalf("want nil, got %v", e)
+				if err != nil {
+					t.Fatalf("want nil, got %v", err)
 				}
 				return
 			}
-			if e == nil {
+			if err == nil {
 				t.Fatal("want error, got nil")
+			}
+			e, ok := asAPIError(err)
+			if !ok {
+				t.Fatalf("want apiError, got %T %v", err, err)
 			}
 			if e.RateLimited() != c.wantRL {
 				t.Errorf("RateLimited = %v, want %v", e.RateLimited(), c.wantRL)
@@ -63,7 +67,11 @@ func TestParseAPIError(t *testing.T) {
 			}
 		})
 	}
-	e := parseAPIError("https://pan.baidu.com/rest/2.0/xpan/file", []byte(rateLimitedBatchBody))
+	err := parseAPIError("https://pan.baidu.com/rest/2.0/xpan/file", []byte(rateLimitedBatchBody))
+	e, ok := asAPIError(err)
+	if !ok {
+		t.Fatalf("want apiError, got %v", err)
+	}
 	if !strings.Contains(e.Error(), "31034") || !strings.Contains(e.Error(), "q0120") {
 		t.Errorf("message should carry item errno and path: %s", e.Error())
 	}

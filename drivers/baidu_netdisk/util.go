@@ -141,32 +141,49 @@ func (d *BaiduNetdisk) requestCtx(ctx context.Context, furl string, method strin
 			return err
 		}
 		log.Debugf("[baidu_netdisk] req: %s, resp: %s", furl, res.String())
-		apiErr := parseAPIError(furl, res.Body())
-		if apiErr != nil {
+		callErr := classifyAPIResponse(furl, res.StatusCode(), res.Body())
+		if callErr != nil {
+			apiErr, _ := asAPIError(callErr)
+			errno := 0
+			rateLimited, notExist := false, false
+			if apiErr != nil {
+				errno = apiErr.Errno
+				rateLimited = apiErr.RateLimited()
+				notExist = apiErr.NotExist()
+			}
 			// [pending-debug] diagnostic only; the body never contains the access token
-			log.Warnf("[baidu-debug] req errno: method=%s opera=%s attempt=%d/3 errno=%d rate_limited=%v not_exist=%v waited=%s elapsed=%s http=%d resp=%s",
-				apiMethod, apiOpera, attempt, apiErr.Errno, apiErr.RateLimited(), apiErr.NotExist(), waited.Truncate(time.Millisecond),
-				time.Since(reqStart).Truncate(time.Millisecond), res.StatusCode(), debugTrunc(res.String(), 600))
+			log.Warnf("[baidu-debug] req errno: method=%s opera=%s attempt=%d/3 errno=%d rate_limited=%v not_exist=%v waited=%s elapsed=%s http=%d resp=%s err=%v",
+				apiMethod, apiOpera, attempt, errno, rateLimited, notExist, waited.Truncate(time.Millisecond),
+				time.Since(reqStart).Truncate(time.Millisecond), res.StatusCode(), debugTrunc(res.String(), 600), callErr)
 		} else if attempt > 1 {
 			log.Warnf("[baidu-debug] req succeeded after retry: method=%s opera=%s attempt=%d/3 waited=%s elapsed=%s resp=%s",
 				apiMethod, apiOpera, attempt, waited.Truncate(time.Millisecond), time.Since(reqStart).Truncate(time.Millisecond), debugTrunc(res.String(), 600))
 		}
-		if apiErr == nil {
+		if callErr == nil {
 			result = outcomeSuccess
 			body = res.Body()
 			return nil
 		}
-		errno := apiErr.Errno
-		if apiErr.RateLimited() {
+		apiErr, isAPI := asAPIError(callErr)
+		if isAPI && apiErr.RateLimited() {
 			result = outcomeRateLimited
 			return apiErr
 		}
-		// Baidu answered without throttling: as far as the breaker is
-		// concerned this is a success, even if the call itself failed.
-		result = outcomeSuccess
-		if apiErr.NotExist() {
+		if _, isHTTP := asHTTPAPIError(callErr); isHTTP || asInvalidStatus(callErr) {
+			// Gateway / transport-class failures are not a Baidu verdict.
+			result = outcomeOther
+		} else {
+			// Baidu answered without throttling: as far as the breaker is
+			// concerned this is a success, even if the call itself failed.
+			result = outcomeSuccess
+		}
+		if isAPI && apiErr.NotExist() {
 			// permanent; callers such as Remove decide whether that is fine
 			return retry.Unrecoverable(apiErr)
+		}
+		errno := 0
+		if isAPI {
+			errno = apiErr.Errno
 		}
 		// NOTE: per the filemanager docs 111 means "an async task is running",
 		// but it has always been treated as token expiry here; kept unchanged.
@@ -183,12 +200,15 @@ func (d *BaiduNetdisk) requestCtx(ctx context.Context, furl string, method strin
 			return nil
 		}
 
-		return apiErr
+		if !retryableAPICallError(callErr) {
+			return retry.Unrecoverable(callErr)
+		}
+		return callErr
 	},
 		retry.Context(ctx),
 		retry.LastErrorOnly(true),
 		retry.Attempts(3),
-		retry.Delay(time.Second),
+		retry.Delay(requestRetryDelay),
 		retry.DelayType(func(n uint, err error, config *retry.Config) time.Duration {
 			if e, ok := asAPIError(err); ok && e.RateLimited() {
 				return 0 // the shared cooldown provides the delay
@@ -196,6 +216,34 @@ func (d *BaiduNetdisk) requestCtx(ctx context.Context, furl string, method strin
 			return retry.BackOffDelay(n, err, config)
 		}))
 	return body, err
+}
+
+// requestRetryDelay is the base backoff between Baidu API retries. Tests may
+// shorten it so persistent 5xx cases do not sleep for seconds.
+var requestRetryDelay = time.Second
+
+func asInvalidStatus(err error) bool {
+	_, ok := asInvalidAPIResponse(err)
+	return ok
+}
+
+// classifyAPIResponse turns an HTTP reply into an error. HTTP 2xx with errno 0
+// JSON is success. Gateway pages, empty bodies, and non-2xx statuses are errors
+// so callers never treat a 504 as a completed create.
+func classifyAPIResponse(furl string, status int, body []byte) error {
+	apiErr := parseAPIError(furl, body)
+	if status < 200 || status >= 300 {
+		httpErr := &httpAPIError{
+			URL:    furl,
+			Status: status,
+			Body:   debugTrunc(strings.TrimSpace(string(body)), 200),
+		}
+		if e, ok := asAPIError(apiErr); ok {
+			httpErr.API = e
+		}
+		return httpErr
+	}
+	return apiErr
 }
 
 func (d *BaiduNetdisk) get(pathname string, params map[string]string, resp interface{}) ([]byte, error) {
@@ -374,7 +422,29 @@ func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, bloc
 	if block_list != "" {
 		form["block_list"] = block_list
 	}
-	return d.postForm("/xpan/file", params, form, resp)
+	raw, err := d.postForm("/xpan/file", params, form, resp)
+	if err != nil {
+		return raw, err
+	}
+	if f, ok := resp.(*File); ok {
+		if err := validateFileResult(path, *f); err != nil {
+			return raw, err
+		}
+	}
+	return raw, nil
+}
+
+// validateFileResult rejects create/precreate payloads that cannot identify the
+// written object. An empty path becomes name "." in fileToObj, which is the
+// production pending-put mismatch.
+func validateFileResult(requested string, f File) error {
+	if debugFileIncomplete(f) {
+		return fmt.Errorf("baidu returned incomplete file metadata for %s: %s", requested, debugFileSummary(f))
+	}
+	if requested != "" && f.Path != requested {
+		return fmt.Errorf("baidu returned path %q, want %q", f.Path, requested)
+	}
+	return nil
 }
 
 func joinTime(form map[string]string, ctime, mtime int64) {

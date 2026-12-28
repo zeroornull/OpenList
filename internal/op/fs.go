@@ -658,6 +658,7 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 		dstDirPath, link = urlTreeSplitLineFormPath(stdpath.Join(dstDirPath, file.GetName()))
 		file = &stream.FileStream{Obj: &model.Object{Name: link}, Closers: utils.Closers{file}}
 	}
+	requestedName = file.GetName()
 	// if file exist and size = 0, delete it
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, file.GetName())
@@ -713,12 +714,13 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 		return errs.NotImplement
 	}
 	if err == nil {
-		// [pending-debug] diagnostic only: the driver returned an object whose name differs from the requested one
 		if newObj != nil {
-			if rn := newObj.GetName(); rn != requestedName || rn == "" || rn == "." {
+			if rn := newObj.GetName(); rn != requestedName || rn == "" || rn == "." || rn == ".." {
+				// [pending-debug] diagnostic only: the driver returned an object whose name differs from the requested one
 				log.Warnf("[pending-debug] put returned name mismatch: storage=%s requested=%q returned_name=%q returned_path=%q size=%d returned_size=%d pending_key=%q",
 					storage.GetStorage().MountPath, dstPath, rn, newObj.GetPath(), file.GetSize(), newObj.GetSize(),
 					stdpath.Join(Key(storage, dstDirPath), rn))
+				return errors.Errorf("put returned invalid object name %q for requested %q", rn, requestedName)
 			}
 		}
 		Cache.linkCache.DeleteKey(Key(storage, dstPath))

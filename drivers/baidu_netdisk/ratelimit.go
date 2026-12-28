@@ -1,10 +1,13 @@
 package baidu_netdisk
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"sync"
 	"time"
 
@@ -89,16 +92,73 @@ func (e *apiError) Unwrap() error {
 
 func isNotExistErrno(n int) bool { return n == errnoNotExist || n == errnoPCSNotExist }
 
+// invalidAPIResponse is a non-JSON, empty, or otherwise unusable Baidu reply.
+// These used to be treated as errno 0 success, which made HTTP 504 HTML pages
+// look like a completed create with fs_id=0 and path="".
+type invalidAPIResponse struct {
+	URL    string
+	Status int
+	Reason string
+	Body   string
+}
+
+func (e *invalidAPIResponse) Error() string {
+	if e.Status != 0 {
+		return fmt.Sprintf("req: [%s] ,http: %d, %s, body: %s", e.URL, e.Status, e.Reason, e.Body)
+	}
+	return fmt.Sprintf("req: [%s] ,%s, body: %s", e.URL, e.Reason, e.Body)
+}
+
+func (e *invalidAPIResponse) Retryable() bool {
+	return e.Status == 0 || e.Status == http.StatusTooManyRequests || e.Status >= 500
+}
+
+// httpAPIError is a non-2xx response whose body may still carry a Baidu errno.
+type httpAPIError struct {
+	URL    string
+	Status int
+	Body   string
+	API    *apiError
+}
+
+func (e *httpAPIError) Error() string {
+	if e.API != nil {
+		return fmt.Sprintf("req: [%s] ,http: %d, %v", e.URL, e.Status, e.API)
+	}
+	return fmt.Sprintf("req: [%s] ,http: %d, body: %s", e.URL, e.Status, e.Body)
+}
+
+func (e *httpAPIError) Unwrap() error {
+	if e.API != nil {
+		return e.API
+	}
+	return nil
+}
+
+func (e *httpAPIError) Retryable() bool {
+	return e.Status == http.StatusTooManyRequests || e.Status >= 500
+}
+
 // parseAPIError returns nil when body has errno 0. For a failed filemanager
 // batch it keeps the failed info[] items, which carry the real cause.
-func parseAPIError(furl string, body []byte) *apiError {
+// Empty or non-JSON bodies are errors: treating them as errno 0 hid gateway
+// failures such as HTTP 504 HTML pages.
+func parseAPIError(furl string, body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return &invalidAPIResponse{URL: furl, Reason: "empty body"}
+	}
+	if !json.Valid(trimmed) {
+		return &invalidAPIResponse{URL: furl, Reason: "non-JSON body", Body: debugTrunc(string(trimmed), 200)}
+	}
 	var r struct {
 		Errno int       `json:"errno"`
 		Info  []apiItem `json:"info"`
 	}
-	if err := utils.Json.Unmarshal(body, &r); err != nil {
-		// keep the previous behaviour for odd bodies: only look at errno
-		r.Errno = utils.Json.Get(body, "errno").ToInt()
+	if err := utils.Json.Unmarshal(trimmed, &r); err != nil {
+		// Valid JSON with an unexpected shape (e.g. info as a string): keep
+		// the previous errno-only behaviour.
+		r.Errno = utils.Json.Get(trimmed, "errno").ToInt()
 		r.Info = nil
 	}
 	if r.Errno == 0 {
@@ -111,6 +171,31 @@ func parseAPIError(furl string, body []byte) *apiError {
 		}
 	}
 	return e
+}
+
+func asInvalidAPIResponse(err error) (*invalidAPIResponse, bool) {
+	var e *invalidAPIResponse
+	ok := errors.As(err, &e)
+	return e, ok
+}
+
+func asHTTPAPIError(err error) (*httpAPIError, bool) {
+	var e *httpAPIError
+	ok := errors.As(err, &e)
+	return e, ok
+}
+
+func retryableAPICallError(err error) bool {
+	if e, ok := asHTTPAPIError(err); ok {
+		return e.Retryable()
+	}
+	if e, ok := asInvalidAPIResponse(err); ok {
+		return e.Retryable()
+	}
+	if e, ok := asAPIError(err); ok {
+		return !e.NotExist()
+	}
+	return true
 }
 
 func asAPIError(err error) (*apiError, bool) {
