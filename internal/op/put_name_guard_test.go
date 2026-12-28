@@ -1,0 +1,114 @@
+package op
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+)
+
+// mismatchDriver returns whatever object the test configures, including the
+// production Baidu 504 result: name=".", path="", size=0, err=nil.
+type mismatchDriver struct {
+	*lagDriver
+	ret model.Obj
+	err error
+}
+
+func (d *mismatchDriver) Put(_ context.Context, _ model.Obj, _ model.FileStreamer, _ driver.UpdateProgress) (model.Obj, error) {
+	return d.ret, d.err
+}
+
+func TestPutRejectsDotNameFromDriver(t *testing.T) {
+	base := newLagDriver(t)
+	d := &mismatchDriver{
+		lagDriver: base,
+		ret: &model.Object{
+			Name: ".",
+			Path: "",
+			Size: 0,
+		},
+	}
+	file := &stream.FileStream{
+		Obj:    &model.Object{Name: "xn106_blob", Size: 7, Modified: time.Now()},
+		Reader: strings.NewReader("payload"),
+	}
+	err := Put(context.Background(), d, "/dir", file, nil)
+	if err == nil {
+		t.Fatal("op.Put succeeded after driver returned name=\".\" path=\"\" size=0")
+	}
+	if _, ok := getPending(Key(d, "/dir/"), "."); ok {
+		t.Fatal("pending recorded under \".\" after mismatched put")
+	}
+	if _, ok := getPending(Key(d, "/dir/"), "xn106_blob"); ok {
+		t.Fatal("pending recorded for requested name even though Put should have failed")
+	}
+	if _, err := getFile(d, "xn106_blob"); err == nil {
+		t.Fatal("Get succeeded for blob that was never registered under its real name")
+	}
+}
+
+func TestPutRejectsEmptyAndMismatchedNames(t *testing.T) {
+	cases := []struct {
+		name string
+		obj  model.Obj
+	}{
+		{"empty name", &model.Object{Name: "", Path: "/dir/xn106_blob", Size: 7}},
+		{"dot name", &model.Object{Name: ".", Path: "", Size: 0}},
+		{"dotdot name", &model.Object{Name: "..", Path: "/dir/..", Size: 0}},
+		{"other name", &model.Object{Name: "other.bin", Path: "/dir/other.bin", Size: 7}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			base := newLagDriver(t)
+			d := &mismatchDriver{lagDriver: base, ret: c.obj}
+			file := &stream.FileStream{
+				Obj:    &model.Object{Name: "xn106_blob", Size: 7, Modified: time.Now()},
+				Reader: strings.NewReader("payload"),
+			}
+			if err := Put(context.Background(), d, "/dir", file, nil); err == nil {
+				t.Fatalf("op.Put succeeded with returned name %q", c.obj.GetName())
+			}
+			if _, ok := getPending(Key(d, "/dir/"), c.obj.GetName()); ok {
+				t.Fatalf("pending recorded under returned name %q", c.obj.GetName())
+			}
+			if _, ok := getPending(Key(d, "/dir/"), "xn106_blob"); ok {
+				t.Fatal("pending recorded under requested name after failed put")
+			}
+		})
+	}
+}
+
+func TestPutSuccessRecordsPendingUnderRequestedName(t *testing.T) {
+	d := newLagDriver(t)
+	d.setHidden("xn106_blob", true)
+	putFile(t, d, "xn106_blob")
+	if _, ok := getPending(Key(d, "/dir/"), "xn106_blob"); !ok {
+		t.Fatal("pending missing for requested name after successful put")
+	}
+	if _, err := getFile(d, "xn106_blob"); err != nil {
+		t.Fatalf("get after put: %v", err)
+	}
+}
+
+func TestPutDriverErrorLeavesPendingClean(t *testing.T) {
+	base := newLagDriver(t)
+	d := &mismatchDriver{lagDriver: base, err: context.DeadlineExceeded}
+	file := &stream.FileStream{
+		Obj:    &model.Object{Name: "xn106_blob", Size: 7, Modified: time.Now()},
+		Reader: strings.NewReader("payload"),
+	}
+	if err := Put(context.Background(), d, "/dir", file, nil); err == nil {
+		t.Fatal("want driver error")
+	}
+	if _, ok := getPending(Key(d, "/dir/"), "xn106_blob"); ok {
+		t.Fatal("pending recorded after driver error")
+	}
+	if _, ok := getPending(Key(d, "/dir/"), "."); ok {
+		t.Fatal("pending recorded under . after driver error")
+	}
+}

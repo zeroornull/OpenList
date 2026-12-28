@@ -330,7 +330,7 @@ func (b *s3Backend) putStream(
 
 	err = fs.PutDirectly(ctx, reqPath, stream)
 	if err != nil {
-		return err
+		return mapBackendError(err)
 	}
 
 	b.meta.Store(fp, meta)
