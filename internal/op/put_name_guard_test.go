@@ -2,6 +2,7 @@ package op
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +111,45 @@ func TestPutDriverErrorLeavesPendingClean(t *testing.T) {
 	}
 	if _, ok := getPending(Key(d, "/dir/"), "."); ok {
 		t.Fatal("pending recorded under . after driver error")
+	}
+}
+
+func TestOpPutFailureInvalidatesParentDirCache(t *testing.T) {
+	base := newLagDriver(t)
+	d := &mismatchDriver{
+		lagDriver: base,
+		err:       errors.New("http 504 gateway timeout"),
+	}
+	ctx := context.Background()
+	dirKey := Key(d, "/dir")
+	// Prime the 30-minute dirCache with a listing that does NOT contain "late_blob".
+	Cache.dirCache.SetWithTTL(dirKey, newDirectoryCache([]model.Obj{&model.Object{Name: "existing", Size: 3}}), 30*time.Minute)
+
+	file := &stream.FileStream{
+		Obj:    &model.Object{Name: "late_blob", Size: 7, Modified: time.Now(), Ctime: time.Now()},
+		Reader: strings.NewReader("payload"),
+	}
+	if err := Put(ctx, d, "/dir", file, nil); err == nil {
+		t.Fatal("op.Put succeeded, want error")
+	}
+	if _, ok := Cache.dirCache.Get(dirKey); ok {
+		t.Fatal("dirCache was not invalidated after failed Put")
+	}
+	if _, ok := getPending(Key(d, "/dir/"), "late_blob"); ok {
+		t.Fatal("failed Put must not leave a pending entry")
+	}
+
+	// Backend finishes persisting late_blob asynchronously; next Get must re-list
+	// and return it immediately without waiting 30 minutes for TTL.
+	base.mu.Lock()
+	base.files["/dir"] = append(base.files["/dir"], "late_blob")
+	base.mu.Unlock()
+
+	got, err := Get(ctx, d, "/dir/late_blob")
+	if err != nil {
+		t.Fatalf("Get after failed Put + async backend persist failed: %v", err)
+	}
+	if got.GetName() != "late_blob" {
+		t.Fatalf("unexpected obj: name=%q size=%d", got.GetName(), got.GetSize())
 	}
 }

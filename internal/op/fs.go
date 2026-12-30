@@ -2,6 +2,7 @@ package op
 
 import (
 	"context"
+	"net/url"
 	stdpath "path"
 	"strconv"
 	"strings"
@@ -48,7 +49,11 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 	}
 
-	objs, err, _ := listG.Do(key, func() ([]model.Obj, error) {
+	flightKey := key
+	if base, ok := ctx.Value(conf.ThumbnailBaseURLKey).(*url.URL); ok && storage.Config().NoCache {
+		flightKey += ":" + strconv.Quote(base.String())
+	}
+	objs, err, _ := listG.Do(flightKey, func() ([]model.Obj, error) {
 		dir, err := GetUnwrap(ctx, storage, path)
 		if err != nil {
 			return nil, errors.WithMessage(err, "failed get dir")
@@ -203,7 +208,7 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 
 	if !dirCacheExists || refreshList {
 		var obj model.Obj
-		list(ctx, storage, dir, model.ListArgs{Refresh: refreshList}, func(objs []model.Obj) error {
+		_, err := list(ctx, storage, dir, model.ListArgs{Refresh: refreshList}, func(objs []model.Obj) error {
 			for _, f := range objs {
 				if f.GetName() == name {
 					if excludeTemp && model.ObjHasMask(f, model.Temp) {
@@ -217,6 +222,10 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 		})
 		if obj != nil {
 			return obj, nil
+		}
+		// A file in the parent path means the object is missing, not a failed listing.
+		if err != nil && !errs.IsNotFoundError(err) && !errors.Is(errors.Cause(err), errs.NotFolder) {
+			return nil, errors.WithMessage(err, "failed to get obj")
 		}
 	}
 	log.Debugf("cant find obj with name: %s", name)
@@ -536,7 +545,7 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 	srcPath = utils.FixAndCleanPath(srcPath)
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	if dstDirPath == stdpath.Dir(srcPath) {
-		return errors.New("copy in place")
+		return errors.WithStack(errs.NotImplement)
 	}
 	srcRawObj, err := Get(ctx, storage, srcPath, true)
 	if err != nil {
@@ -671,7 +680,7 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 			if err != nil {
 				return errors.WithMessagef(err, "while uploading, failed remove existing file which size = 0")
 			}
-		} else if storage.Config().NoOverwriteUpload {
+		} else if storage.Config().NoOverwriteUpload && ctx.Value(conf.SkipNoOverwriteKey) == nil {
 			// try to rename old obj
 			err = Rename(ctx, storage, dstPath, tempName)
 			if err != nil {
@@ -713,16 +722,16 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	default:
 		return errs.NotImplement
 	}
-	if err == nil {
-		if newObj != nil {
-			if rn := newObj.GetName(); rn != requestedName || rn == "" || rn == "." || rn == ".." {
-				// [pending-debug] diagnostic only: the driver returned an object whose name differs from the requested one
-				log.Warnf("[pending-debug] put returned name mismatch: storage=%s requested=%q returned_name=%q returned_path=%q size=%d returned_size=%d pending_key=%q",
-					storage.GetStorage().MountPath, dstPath, rn, newObj.GetPath(), file.GetSize(), newObj.GetSize(),
-					stdpath.Join(Key(storage, dstDirPath), rn))
-				return errors.Errorf("put returned invalid object name %q for requested %q", rn, requestedName)
-			}
+	if err == nil && newObj != nil {
+		if rn := newObj.GetName(); rn != requestedName || rn == "" || rn == "." || rn == ".." {
+			// [pending-debug] diagnostic only: the driver returned an object whose name differs from the requested one
+			log.Warnf("[pending-debug] put returned name mismatch: storage=%s requested=%q returned_name=%q returned_path=%q size=%d returned_size=%d pending_key=%q",
+				storage.GetStorage().MountPath, dstPath, rn, newObj.GetPath(), file.GetSize(), newObj.GetSize(),
+				stdpath.Join(Key(storage, dstDirPath), rn))
+			err = errors.Errorf("put returned invalid object name %q for requested %q", rn, requestedName)
 		}
+	}
+	if err == nil {
 		Cache.linkCache.DeleteKey(Key(storage, dstPath))
 		if !storage.Config().NoCache {
 			if newObj == nil {
@@ -740,6 +749,15 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 
 		if ctx.Value(conf.SkipHookKey) == nil && needHandleObjsUpdateHook() {
 			go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
+		}
+	} else {
+		// A failed write (e.g. an ambiguous gateway 504) may still have landed
+		// on the backend asynchronously. Drop the parent dirCache and linkCache
+		// so the next Get/HEAD re-lists from the backend instead of serving a
+		// stale miss for the full cache_expiration TTL.
+		Cache.linkCache.DeleteKey(Key(storage, dstPath))
+		if !storage.Config().NoCache {
+			Cache.dirCache.Delete(Key(storage, dstDirPath))
 		}
 	}
 	log.Debugf("put file [%s] done", file.GetName())

@@ -570,3 +570,51 @@ func TestS3PutRateLimitReturnsSlowDown(t *testing.T) {
 		t.Fatalf("PUT rate-limit body lacks SlowDown: %s", putBody)
 	}
 }
+
+// If a PUT fails ambiguously (504 + not visible during the verify window),
+// op.Put invalidates the parent dirCache. If Baidu finishes persisting the file
+// shortly after, the next HEAD/GET re-lists from Baidu and returns 200
+// immediately without waiting 30 minutes for cache_expiration.
+func TestS3PutFailureInvalidatesStaleDirCacheForLatePersist(t *testing.T) {
+	blob := "velero_k3s_pvc_backup/late_persist_blob"
+	mock := &s3BaiduMock{
+		createHandler: func(int64, *http.Request) (int, string, string) {
+			return 504, "text/html", baiduNginx504
+		},
+		files: map[string]s3BaiduFile{},
+	}
+	srv := setupBaiduS3(t, mock)
+
+	// Prime the 30-minute dirCache for /velero_k3s_pvc_backup (empty).
+	preHead, _ := s3Do(t, http.MethodHead, srv.URL+"/baidu/"+blob, "")
+	if preHead.StatusCode != http.StatusNotFound {
+		t.Fatalf("initial HEAD = %d, want 404", preHead.StatusCode)
+	}
+
+	// PUT fails with 5xx (verify window sees nothing).
+	putResp, putBody := s3Do(t, http.MethodPut, srv.URL+"/baidu/"+blob, "payload")
+	if putResp.StatusCode < 500 {
+		t.Fatalf("PUT status = %d, want 5xx; body=%s", putResp.StatusCode, putBody)
+	}
+
+	// Simulate Baidu completing async persistence AFTER the failed PUT returned.
+	mock.mu.Lock()
+	mock.files["/"+blob] = s3BaiduFile{
+		Path:        "/" + blob,
+		Name:        "late_persist_blob",
+		Size:        7,
+		FsID:        88001,
+		ServerMtime: time.Now().Unix(),
+	}
+	mock.mu.Unlock()
+
+	// Next HEAD/GET must re-list from Baidu and return 200 immediately (no 30-min wait).
+	headResp, _ := s3Do(t, http.MethodHead, srv.URL+"/baidu/"+blob, "")
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD after failed PUT + late persist = %d, want 200 (dirCache must be invalidated)", headResp.StatusCode)
+	}
+	getResp, getBody := s3Do(t, http.MethodGet, srv.URL+"/baidu/"+blob, "")
+	if getResp.StatusCode != http.StatusOK || getBody != "payload" {
+		t.Fatalf("GET after failed PUT + late persist = %d body=%q, want 200 payload", getResp.StatusCode, getBody)
+	}
+}

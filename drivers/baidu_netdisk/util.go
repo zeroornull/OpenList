@@ -196,7 +196,8 @@ func (d *BaiduNetdisk) requestCtxWithRetry(ctx context.Context, furl string, met
 		}
 		// NOTE: per the filemanager docs 111 means "an async task is running",
 		// but it has always been treated as token expiry here; kept unchanged.
-		if utils.SliceContains([]int{111, -6}, errno) {
+		// Upstream #3232 added 20016/20017 to the token-refresh list.
+		if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
 			log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
 			err2 := d.refreshToken()
 			if err2 != nil {
@@ -214,7 +215,7 @@ func (d *BaiduNetdisk) requestCtxWithRetry(ctx context.Context, furl string, met
 			// (31034 rate limit and 111/-6 token refresh, handled above) may retry here.
 			// Ambiguous failures (5xx, non-JSON, empty body) return immediately so
 			// create() can verify whether Baidu persisted the file before deciding.
-			if !(isAPI && utils.SliceContains([]int{111, -6}, errno)) {
+			if !(isAPI && utils.SliceContains([]int{111, -6, 20016, 20017}, errno)) {
 				return retry.Unrecoverable(callErr)
 			}
 		}
