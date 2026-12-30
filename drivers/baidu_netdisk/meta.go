@@ -26,6 +26,7 @@ type Addition struct {
 	CustomUploadPartSize  int64  `json:"custom_upload_part_size" type:"number" default:"0" help:"0 for auto"`
 	LowBandwithUploadMode bool   `json:"low_bandwith_upload_mode" default:"false"`
 	OnlyListVideoFile     bool   `json:"only_list_video_file" default:"false"`
+	CreateConcurrency     int    `json:"create_concurrency" type:"number" default:"3" help:"max concurrent create requests per storage (1<=concurrency<=32, default 3)"`
 }
 
 const (
@@ -35,6 +36,8 @@ const (
 	UPLOAD_RETRY_COUNT           = 3
 	UPLOAD_RETRY_WAIT_TIME       = time.Second * 1
 	UPLOAD_RETRY_MAX_WAIT_TIME   = time.Second * 5
+	DEFAULT_CREATE_CONCURRENCY   = 3
+	MAX_CREATE_CONCURRENCY       = 32
 )
 
 var config = driver.Config{

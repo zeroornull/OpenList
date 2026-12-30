@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/OpenListTeam/OpenList/v4/drivers/baidu_netdisk"
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -39,10 +40,12 @@ type s3BaiduMock struct {
 }
 
 type s3BaiduFile struct {
-	Path string
-	Name string
-	Size int64
-	FsID int64
+	Path        string
+	Name        string
+	Size        int64
+	FsID        int64
+	ServerMtime int64
+	Md5         string
 }
 
 func (m *s3BaiduMock) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -61,16 +64,24 @@ func (m *s3BaiduMock) RoundTrip(r *http.Request) (*http.Response, error) {
 				"fs_id": 1, "path": "/velero_k3s_pvc_backup", "server_filename": "velero_k3s_pvc_backup", "size": 0, "isdir": 1,
 			})
 		}
-		if !m.listHidden.Load() {
+		isVerifyList := r.URL.Query().Get("order") == "time" && r.URL.Query().Get("desc") == "1"
+		if !m.listHidden.Load() || isVerifyList {
 			for _, f := range m.files {
 				parent := f.Path[:strings.LastIndex(f.Path, "/")]
 				if parent == "" {
 					parent = "/"
 				}
 				if parent == dir {
-					list = append(list, map[string]any{
+					entry := map[string]any{
 						"fs_id": f.FsID, "path": f.Path, "server_filename": f.Name, "size": f.Size, "isdir": 0,
-					})
+					}
+					if f.ServerMtime > 0 {
+						entry["server_mtime"] = f.ServerMtime
+					}
+					if f.Md5 != "" {
+						entry["md5"] = f.Md5
+					}
+					list = append(list, entry)
 				}
 			}
 		}
@@ -310,6 +321,69 @@ func TestS3PutSuccessThenImmediateHeadGet(t *testing.T) {
 	}
 }
 
+// Production 504 where Baidu actually persisted the file asynchronously:
+// verify-before-retry adopts the real record without sending a 2nd create,
+// S3 PUT returns 200, and immediate HEAD/GET from both the same client and a
+// second client succeed even with a stale 30-minute directory cache.
+func TestS3PutBaidu504AdoptedViaListThenImmediateHeadGet(t *testing.T) {
+	blob := "velero_k3s_pvc_backup/qe15f5b7feb9c67c5ba7e8c6c705202b3-s28b2248f2e665ec6148"
+	var mock *s3BaiduMock
+	mock = &s3BaiduMock{
+		createHandler: func(call int64, r *http.Request) (int, string, string) {
+			p := r.Form.Get("path")
+			name := p[strings.LastIndex(p, "/")+1:]
+			// Simulate Baidu persisting server-side despite returning 504.
+			mock.mu.Lock()
+			mock.files[p] = s3BaiduFile{
+				Path:        p,
+				Name:        name,
+				Size:        7,
+				FsID:        99001,
+				ServerMtime: time.Now().Unix(),
+			}
+			mock.mu.Unlock()
+			return 504, "text/html", baiduNginx504
+		},
+		files: map[string]s3BaiduFile{},
+	}
+	mock.listHidden.Store(true)
+	srv := setupBaiduS3(t, mock)
+
+	putResp, putBody := s3Do(t, http.MethodPut, srv.URL+"/baidu/"+blob, "payload")
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200 via verify-adoption; body=%s", putResp.StatusCode, putBody)
+	}
+	if got := mock.createCalls.Load(); got != 1 {
+		t.Fatalf("create calls = %d, want 1 (must not send a 2nd create after adoption)", got)
+	}
+
+	// Same client HEAD/GET
+	headResp, _ := s3Do(t, http.MethodHead, srv.URL+"/baidu/"+blob, "")
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("same-client HEAD = %d, want 200", headResp.StatusCode)
+	}
+	getResp, getBody := s3Do(t, http.MethodGet, srv.URL+"/baidu/"+blob, "")
+	if getResp.StatusCode != http.StatusOK || getBody != "payload" {
+		t.Fatalf("same-client GET = %d body=%q, want 200 payload", getResp.StatusCode, getBody)
+	}
+
+	// Separate client HEAD/GET (simulating another kopia volume in the same repo)
+	otherClient := &http.Client{}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/baidu/"+blob, nil)
+	otherResp, err := otherClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherResp.Body.Close()
+	otherBody, _ := io.ReadAll(otherResp.Body)
+	if otherResp.StatusCode != http.StatusOK || string(otherBody) != "payload" {
+		t.Fatalf("other-client GET = %d body=%q, want 200 payload", otherResp.StatusCode, string(otherBody))
+	}
+}
+
+// When create 504s and the file never appears in Baidu list, S3 returns 5xx
+// with no ghost entry; when the S3 client (kopia) retries PUT, it succeeds
+// with rtype=3 and becomes immediately visible to HEAD/GET.
 func TestS3PutRetryAfter504ThenHeadGet(t *testing.T) {
 	mock := &s3BaiduMock{
 		createHandler: func(call int64, r *http.Request) (int, string, string) {
@@ -329,23 +403,72 @@ func TestS3PutRetryAfter504ThenHeadGet(t *testing.T) {
 	srv := setupBaiduS3(t, mock)
 
 	blob := "velero_k3s_pvc_backup/qe15f5b7feb9c67c5ba7e8c6c705202b3-s28b2248f2e665ec6148"
-	putResp, putBody := s3Do(t, http.MethodPut, srv.URL+"/baidu/"+blob, "payload")
-	if putResp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT after retry status = %d body=%s", putResp.StatusCode, putBody)
+	// 1st PUT fails with 5xx, no blind 2nd create, no ghost entry.
+	putResp1, putBody1 := s3Do(t, http.MethodPut, srv.URL+"/baidu/"+blob, "payload")
+	if putResp1.StatusCode < 500 {
+		t.Fatalf("1st PUT status = %d, want 5xx; body=%s", putResp1.StatusCode, putBody1)
 	}
-	if mock.createCalls.Load() < 2 {
-		t.Fatalf("create calls = %d, want retry after 504", mock.createCalls.Load())
+	if got := mock.createCalls.Load(); got != 1 {
+		t.Fatalf("after 1st PUT create calls = %d, want 1", got)
+	}
+	headResp1, _ := s3Do(t, http.MethodHead, srv.URL+"/baidu/"+blob, "")
+	if headResp1.StatusCode != http.StatusNotFound {
+		t.Fatalf("HEAD after failed PUT = %d, want 404 (no ghost entry)", headResp1.StatusCode)
+	}
+
+	// Client retries PUT -> succeeds and is immediately visible.
+	putResp2, putBody2 := s3Do(t, http.MethodPut, srv.URL+"/baidu/"+blob, "payload")
+	if putResp2.StatusCode != http.StatusOK {
+		t.Fatalf("retried PUT status = %d body=%s", putResp2.StatusCode, putBody2)
+	}
+	if mock.createCalls.Load() != 2 {
+		t.Fatalf("create calls = %d, want 2", mock.createCalls.Load())
 	}
 	mock.mu.Lock()
-	defer mock.mu.Unlock()
 	for i, rt := range mock.rtypes {
 		if rt != "3" {
+			mock.mu.Unlock()
 			t.Fatalf("create[%d] rtype=%q, want 3 (overwrite) so retry cannot rename to (1)", i, rt)
 		}
 	}
-	headResp, _ := s3Do(t, http.MethodHead, srv.URL+"/baidu/"+blob, "")
-	if headResp.StatusCode != http.StatusOK {
-		t.Fatalf("HEAD after retried PUT = %d, want 200", headResp.StatusCode)
+	mock.mu.Unlock()
+	headResp2, _ := s3Do(t, http.MethodHead, srv.URL+"/baidu/"+blob, "")
+	if headResp2.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD after retried PUT = %d, want 200", headResp2.StatusCode)
+	}
+	getResp2, getBody2 := s3Do(t, http.MethodGet, srv.URL+"/baidu/"+blob, "")
+	if getResp2.StatusCode != http.StatusOK || getBody2 != "payload" {
+		t.Fatalf("GET after retried PUT = %d body=%q, want 200 payload", getResp2.StatusCode, getBody2)
+	}
+}
+
+// Overwrite 504 with only an OLD version present in Baidu list must return 5xx
+// and never falsely adopt the stale version.
+func TestS3PutOverwrite504OldVersionNotAdopted(t *testing.T) {
+	blob := "velero_k3s_pvc_backup/kopia.maintenance"
+	mock := &s3BaiduMock{
+		createHandler: func(int64, *http.Request) (int, string, string) {
+			return 504, "text/html", baiduNginx504
+		},
+		files: map[string]s3BaiduFile{
+			"/" + blob: {
+				Path:        "/" + blob,
+				Name:        "kopia.maintenance",
+				Size:        7,
+				FsID:        42,
+				ServerMtime: time.Now().Add(-10 * time.Minute).Unix(),
+			},
+		},
+	}
+	mock.listHidden.Store(true)
+	srv := setupBaiduS3(t, mock)
+
+	putResp, putBody := s3Do(t, http.MethodPut, srv.URL+"/baidu/"+blob, "payload")
+	if putResp.StatusCode < 500 {
+		t.Fatalf("overwrite PUT with stale list entry returned %d, want 5xx; body=%s", putResp.StatusCode, putBody)
+	}
+	if got := mock.createCalls.Load(); got != 1 {
+		t.Fatalf("create calls = %d, want 1", got)
 	}
 }
 

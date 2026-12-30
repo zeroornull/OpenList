@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -99,6 +101,10 @@ func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCall
 }
 
 func (d *BaiduNetdisk) requestCtx(ctx context.Context, furl string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
+	return d.requestCtxWithRetry(ctx, furl, method, callback, resp, true)
+}
+
+func (d *BaiduNetdisk) requestCtxWithRetry(ctx context.Context, furl string, method string, callback base.ReqCallback, resp interface{}, retryAmbiguous bool) ([]byte, error) {
 	var body []byte
 	var waited time.Duration
 	attempt := 0
@@ -137,6 +143,9 @@ func (d *BaiduNetdisk) requestCtx(ctx context.Context, furl string, method strin
 				apiMethod, apiOpera, attempt, time.Since(reqStart).Truncate(time.Millisecond), err)
 			if ctx.Err() != nil {
 				return retry.Unrecoverable(ctx.Err())
+			}
+			if !retryAmbiguous {
+				return retry.Unrecoverable(err)
 			}
 			return err
 		}
@@ -200,6 +209,15 @@ func (d *BaiduNetdisk) requestCtx(ctx context.Context, furl string, method strin
 			return nil
 		}
 
+		if !retryAmbiguous {
+			// For non-idempotent create calls, only explicit pre-execution rejections
+			// (31034 rate limit and 111/-6 token refresh, handled above) may retry here.
+			// Ambiguous failures (5xx, non-JSON, empty body) return immediately so
+			// create() can verify whether Baidu persisted the file before deciding.
+			if !(isAPI && utils.SliceContains([]int{111, -6}, errno)) {
+				return retry.Unrecoverable(callErr)
+			}
+		}
 		if !retryableAPICallError(callErr) {
 			return retry.Unrecoverable(callErr)
 		}
@@ -247,7 +265,11 @@ func classifyAPIResponse(furl string, status int, body []byte) error {
 }
 
 func (d *BaiduNetdisk) get(pathname string, params map[string]string, resp interface{}) ([]byte, error) {
-	return d.request("https://pan.baidu.com/rest/2.0"+pathname, http.MethodGet, func(req *resty.Request) {
+	return d.getCtx(context.Background(), pathname, params, resp)
+}
+
+func (d *BaiduNetdisk) getCtx(ctx context.Context, pathname string, params map[string]string, resp interface{}) ([]byte, error) {
+	return d.requestCtx(ctx, "https://pan.baidu.com/rest/2.0"+pathname, http.MethodGet, func(req *resty.Request) {
 		req.SetQueryParams(params)
 	}, resp)
 }
@@ -257,10 +279,14 @@ func (d *BaiduNetdisk) postForm(pathname string, params map[string]string, form 
 }
 
 func (d *BaiduNetdisk) postFormCtx(ctx context.Context, pathname string, params map[string]string, form map[string]string, resp interface{}) ([]byte, error) {
-	return d.requestCtx(ctx, "https://pan.baidu.com/rest/2.0"+pathname, http.MethodPost, func(req *resty.Request) {
+	return d.postFormCtxWithRetry(ctx, pathname, params, form, resp, true)
+}
+
+func (d *BaiduNetdisk) postFormCtxWithRetry(ctx context.Context, pathname string, params map[string]string, form map[string]string, resp interface{}, retryAmbiguous bool) ([]byte, error) {
+	return d.requestCtxWithRetry(ctx, "https://pan.baidu.com/rest/2.0"+pathname, http.MethodPost, func(req *resty.Request) {
 		req.SetQueryParams(params)
 		req.SetFormData(form)
-	}, resp)
+	}, resp, retryAmbiguous)
 }
 
 func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
@@ -402,7 +428,203 @@ func (d *BaiduNetdisk) manage(ctx context.Context, opera string, filelist any) (
 	}, nil)
 }
 
-func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, block_list string, resp any, mtime, ctime int64) ([]byte, error) {
+var (
+	errIncompleteCreateResult = errors.New("baidu create returned incomplete file metadata")
+	// createVerifyDelays controls the read-only parent directory poll schedule
+	// after an ambiguous create failure (5xx, timeout, non-JSON, incomplete 200).
+	// Tests may shorten these delays.
+	createVerifyDelays    = []time.Duration{1 * time.Second, 2 * time.Second}
+	createVerifyListLimit = 50
+	// createVerifyClockSkew tolerates minor clock skew (seconds) between the
+	// local host and Baidu server_mtime when verifying a freshly created file.
+	createVerifyClockSkew int64 = 2
+)
+
+type createVerifyOpts struct {
+	contentMd5  string
+	singleSlice bool
+}
+
+type createVerifySpec struct {
+	path          string
+	size          int64
+	isdir         int
+	contentMd5    string
+	singleSlice   bool
+	localMtime    int64
+	minServerTime int64
+}
+
+func normalizeCreateConcurrency(n int) int {
+	if n <= 0 {
+		return DEFAULT_CREATE_CONCURRENCY
+	}
+	if n > MAX_CREATE_CONCURRENCY {
+		return MAX_CREATE_CONCURRENCY
+	}
+	return n
+}
+
+func (d *BaiduNetdisk) initCreateSem() {
+	d.createSemMu.Lock()
+	defer d.createSemMu.Unlock()
+	d.CreateConcurrency = normalizeCreateConcurrency(d.CreateConcurrency)
+	d.createSem = make(chan struct{}, d.CreateConcurrency)
+}
+
+func (d *BaiduNetdisk) getCreateSem() chan struct{} {
+	d.createSemMu.Lock()
+	defer d.createSemMu.Unlock()
+	if d.createSem == nil {
+		d.CreateConcurrency = normalizeCreateConcurrency(d.CreateConcurrency)
+		d.createSem = make(chan struct{}, d.CreateConcurrency)
+	}
+	return d.createSem
+}
+
+func (d *BaiduNetdisk) acquireCreateSlot(ctx context.Context) (func(), error) {
+	sem := d.getCreateSem()
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-sem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func isAmbiguousCreateError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, errIncompleteCreateResult) {
+		return true
+	}
+	if e, ok := asHTTPAPIError(err); ok {
+		if e.API != nil && e.API.RateLimited() {
+			return false
+		}
+		return e.Status == 0 || e.Status >= 500
+	}
+	if _, ok := asInvalidAPIResponse(err); ok {
+		return true
+	}
+	if _, ok := asAPIError(err); ok {
+		// Explicit Baidu JSON errno (e.g. 31034, 31079, -9): not ambiguous.
+		return false
+	}
+	// Transport / timeout error while caller context is still alive.
+	return true
+}
+
+func md5Matches(remoteMd5, expectedMd5 string) bool {
+	if remoteMd5 == "" || expectedMd5 == "" {
+		return false
+	}
+	if strings.EqualFold(remoteMd5, expectedMd5) {
+		return true
+	}
+	return len(remoteMd5) == 32 && strings.EqualFold(DecryptMd5(remoteMd5), expectedMd5)
+}
+
+// matchesCreatedFile checks whether a parent-directory listing entry is strong
+// evidence that THIS create call persisted on Baidu, without mistaking an older
+// version of the same path (e.g. kopia.maintenance overwrite) for success.
+func matchesCreatedFile(spec createVerifySpec, f File) bool {
+	if validateFileResult(spec.path, f) != nil {
+		return false
+	}
+	if f.Isdir != spec.isdir {
+		return false
+	}
+	if spec.isdir == 1 {
+		st := f.ServerMtime
+		if st == 0 {
+			st = f.ServerCtime
+		}
+		if st == 0 {
+			st = f.Mtime
+		}
+		return st > 0 && st >= spec.minServerTime
+	}
+	if f.Size != spec.size {
+		return false
+	}
+	serverTime := f.ServerMtime
+	if serverTime == 0 {
+		serverTime = f.Mtime
+	}
+	md5OK := md5Matches(f.Md5, spec.contentMd5)
+	if serverTime > 0 {
+		if serverTime < spec.minServerTime {
+			return false
+		}
+	} else if !md5OK {
+		// Neither server_mtime nor matching MD5: refuse to guess.
+		return false
+	}
+	if spec.singleSlice && spec.contentMd5 != "" && f.Md5 != "" && !md5OK {
+		return false
+	}
+	if spec.localMtime > 0 && f.LocalMtime > 0 && f.LocalMtime != spec.localMtime {
+		return false
+	}
+	return true
+}
+
+func (d *BaiduNetdisk) listRecent(ctx context.Context, dir string, limit int) ([]File, error) {
+	if dir == "" {
+		dir = "/"
+	}
+	params := map[string]string{
+		"method": "list",
+		"dir":    dir,
+		"order":  "time",
+		"desc":   "1",
+		"start":  "0",
+		"limit":  strconv.Itoa(limit),
+		"web":    "web",
+	}
+	var resp ListResp
+	_, err := d.getCtx(ctx, "/xpan/file", params, &resp)
+	if err != nil {
+		return nil, err
+	}
+	return resp.List, nil
+}
+
+func (d *BaiduNetdisk) verifyCreatedFile(ctx context.Context, spec createVerifySpec) (File, bool, error) {
+	parentDir := stdpath.Dir(spec.path)
+	var lastErr error
+	for i, delay := range createVerifyDelays {
+		if delay > 0 {
+			t := time.NewTimer(delay)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return File{}, false, ctx.Err()
+			}
+		}
+		files, err := d.listRecent(ctx, parentDir, createVerifyListLimit)
+		if err != nil {
+			lastErr = err
+			log.Warnf("[baidu_netdisk] create verify poll %d/%d list failed: dir=%q path=%q err=%v",
+				i+1, len(createVerifyDelays), parentDir, spec.path, err)
+			continue
+		}
+		for _, f := range files {
+			if matchesCreatedFile(spec, f) {
+				return f, true, nil
+			}
+		}
+	}
+	return File{}, false, lastErr
+}
+
+func (d *BaiduNetdisk) create(ctx context.Context, path string, size int64, isdir int, uploadid, block_list string, resp any, mtime, ctime int64, opts createVerifyOpts) ([]byte, error) {
 	params := map[string]string{
 		"method": "create",
 	}
@@ -422,16 +644,57 @@ func (d *BaiduNetdisk) create(path string, size int64, isdir int, uploadid, bloc
 	if block_list != "" {
 		form["block_list"] = block_list
 	}
-	raw, err := d.postForm("/xpan/file", params, form, resp)
+
+	createStart := time.Now()
+	release, err := d.acquireCreateSlot(ctx)
 	if err != nil {
-		return raw, err
+		return nil, err
 	}
-	if f, ok := resp.(*File); ok {
-		if err := validateFileResult(path, *f); err != nil {
-			return raw, err
+	raw, err := d.postFormCtxWithRetry(ctx, "/xpan/file", params, form, resp, false)
+	// Release the create concurrency slot before any read-only verification sleep/list.
+	release()
+
+	if err == nil {
+		if f, ok := resp.(*File); ok {
+			if verr := validateFileResult(path, *f); verr != nil {
+				err = fmt.Errorf("%w: %v", errIncompleteCreateResult, verr)
+			}
 		}
 	}
-	return raw, nil
+	if err == nil {
+		return raw, nil
+	}
+
+	// On ambiguous failures (504/5xx, timeout, non-JSON, incomplete 200), do NOT
+	// blindly send a second create (which could race an async server-side create
+	// or hit an invalidated uploadid). Instead, check the parent directory first.
+	if f, ok := resp.(*File); ok && isAmbiguousCreateError(ctx, err) {
+		spec := createVerifySpec{
+			path:          path,
+			size:          size,
+			isdir:         isdir,
+			contentMd5:    opts.contentMd5,
+			singleSlice:   opts.singleSlice,
+			localMtime:    mtime,
+			minServerTime: createStart.Unix() - createVerifyClockSkew,
+		}
+		found, matched, verifyErr := d.verifyCreatedFile(ctx, spec)
+		if matched {
+			*f = found
+			log.Warnf("[baidu_netdisk] recovered ambiguous create via parent list verify: path=%q fs_id=%d size=%d elapsed=%s orig_err=%v",
+				path, found.FsId, found.Size, time.Since(createStart).Truncate(time.Millisecond), err)
+			return raw, nil
+		}
+		if verifyErr != nil {
+			log.Warnf("[baidu_netdisk] create verify failed after ambiguous error: path=%q elapsed=%s orig_err=%v verify_err=%v",
+				path, time.Since(createStart).Truncate(time.Millisecond), err, verifyErr)
+		} else {
+			log.Warnf("[baidu_netdisk] create verify did not find file after ambiguous error: path=%q elapsed=%s orig_err=%v",
+				path, time.Since(createStart).Truncate(time.Millisecond), err)
+		}
+	}
+
+	return raw, err
 }
 
 // validateFileResult rejects create/precreate payloads that cannot identify the

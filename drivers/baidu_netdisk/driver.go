@@ -15,6 +15,7 @@ import (
 	stdpath "path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -36,6 +37,8 @@ type BaiduNetdisk struct {
 	uploadThread int
 	vipType      int       // 会员类型，0普通用户(4G/4M)、1普通会员(10G/16M)、2超级会员(20G/32M)
 	cooldown     *cooldown // shared pause after Baidu rate limiting (31034)
+	createSemMu  sync.Mutex
+	createSem    chan struct{}
 }
 
 var ErrUploadIDExpired = errors.New("uploadid expired")
@@ -58,6 +61,7 @@ func (d *BaiduNetdisk) Init(ctx context.Context) error {
 	} else if d.uploadThread > 32 {
 		d.uploadThread, d.UploadThread = 32, "32"
 	}
+	d.initCreateSem()
 
 	if _, err := url.Parse(d.UploadAPI); d.UploadAPI == "" || err != nil {
 		d.UploadAPI = UPLOAD_FALLBACK_API
@@ -100,7 +104,7 @@ func (d *BaiduNetdisk) Link(ctx context.Context, file model.Obj, args model.Link
 
 func (d *BaiduNetdisk) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) (model.Obj, error) {
 	var newDir File
-	_, err := d.create(stdpath.Join(parentDir.GetPath(), dirName), 0, 1, "", "", &newDir, 0, 0)
+	_, err := d.create(ctx, stdpath.Join(parentDir.GetPath(), dirName), 0, 1, "", "", &newDir, 0, 0, createVerifyOpts{})
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +193,7 @@ func (d *BaiduNetdisk) PutRapid(ctx context.Context, dstDir model.Obj, stream mo
 	blockList, _ := utils.Json.MarshalToString([]string{contentMd5})
 
 	var newFile File
-	raw, err := d.create(path, streamSize, 0, "", blockList, &newFile, mtime, ctime)
+	raw, err := d.create(ctx, path, streamSize, 0, "", blockList, &newFile, mtime, ctime, createVerifyOpts{contentMd5: contentMd5, singleSlice: true})
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +408,7 @@ uploadLoop:
 	// step.3 创建文件
 	var newFile File
 	createStart := time.Now()
-	raw, err := d.create(path, streamSize, 0, precreateResp.Uploadid, blockListStr, &newFile, mtime, ctime)
+	raw, err := d.create(ctx, path, streamSize, 0, precreateResp.Uploadid, blockListStr, &newFile, mtime, ctime, createVerifyOpts{contentMd5: contentMd5, singleSlice: count == 1})
 	if err != nil {
 		log.Warnf("[baidu-debug] create failed: requested=%q size=%d elapsed=%s err=%v", path, streamSize, time.Since(createStart).Truncate(time.Millisecond), err)
 		return nil, err
