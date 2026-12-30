@@ -702,7 +702,7 @@ func (d *BaiduNetdisk) create(ctx context.Context, path string, size int64, isdi
 // written object. An empty path becomes name "." in fileToObj, which is the
 // production pending-put mismatch.
 func validateFileResult(requested string, f File) error {
-	if debugFileIncomplete(f) {
+	if f.FsId == 0 || f.Path == "" || (f.Isdir == 0 && f.ServerFilename == "") {
 		return fmt.Errorf("baidu returned incomplete file metadata for %s: %s", requested, debugFileSummary(f))
 	}
 	if requested != "" && f.Path != requested {
